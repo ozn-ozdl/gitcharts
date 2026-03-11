@@ -43,6 +43,9 @@ def _():
     import altair as alt
     from diskcache import Cache
 
+    # Allow large datasets in Altair (needed for big repos)
+    alt.data_transformers.disable_max_rows()
+
     cache = Cache("git-research")
     return alt, cache, datetime, pl, subprocess
 
@@ -96,10 +99,16 @@ def _(mo):
 
 
 @app.cell
-def _(mo):
+def _(mo, repo_params):
+    # In script mode, honor the CLI flag; otherwise default to Quarter for the UI.
+    if mo.app_meta().mode == "script":
+        default_granularity = getattr(repo_params, "granularity", "Quarter")
+    else:
+        default_granularity = "Quarter"
+
     granularity_select = mo.ui.dropdown(
-        options=["Year", "Quarter"],
-        value="Quarter",
+        options=["Year", "Quarter", "Month", "Day", "8h"],
+        value=default_granularity,
         label="Time granularity",
     )
     granularity_select
@@ -121,6 +130,10 @@ def _():
     class RepoParams(BaseModel):
         repo: str = Field(description="Repository URL (HTTPS)")
         samples: int = Field(default=100, description="Number of commits to sample")
+        granularity: str = Field(
+            default="Quarter",
+            description="Time granularity: Year, Quarter, Month, Day, 8h",
+        )
 
     return (RepoParams,)
 
@@ -407,9 +420,21 @@ def _(datetime, granularity_select, pl, raw_df):
         dt = datetime.fromtimestamp(ts)
         if granularity == "Year":
             return str(dt.year)
-        else:  # Quarter
+        elif granularity == "Quarter":
             q = (dt.month - 1) // 3 + 1
             return f"{dt.year}-Q{q}"
+        elif granularity == "Month":
+            return dt.strftime("%Y-%m")
+        elif granularity == "Day":
+            return dt.strftime("%Y-%m-%d")
+        elif granularity == "8h":
+            block = dt.hour // 8  # 0,1,2
+            start_hour = block * 8
+            end_hour = start_hour + 8
+            return f"{dt.strftime('%Y-%m-%d')} {start_hour:02d}:00-{end_hour:02d}:00"
+        else:
+            # Fallback to day-level if an unknown granularity sneaks in
+            return dt.strftime("%Y-%m-%d")
 
 
     # Apply granularity and aggregate
@@ -432,10 +457,21 @@ def _(mo, repo_params, repo_url_input):
     import httpx
 
     _repo = repo_params.repo if mo.app_meta().mode == "script" else repo_url_input.value
-    parts = _repo.split("/")
-    repo_name = parts[-2] if _repo.endswith("/") else parts[-1]
+    repo_name = _repo.rstrip("/").split("/")[-1].removesuffix(".git")
 
-    res = httpx.get(f"https://pypi.org/pypi/{repo_name}/json").json()
+    try:
+        _resp = httpx.get(
+            f"https://pypi.org/pypi/{repo_name}/json",
+            follow_redirects=True,
+            timeout=10,
+        )
+        _json = _resp.json() if _resp.status_code == 200 else {}
+    except (httpx.RequestError, ValueError):
+        _json = {}
+
+    # PyPI error payloads (e.g. 404) may not include "releases".
+    res = _json if isinstance(_json, dict) else {}
+    res.setdefault("releases", {})
     return repo_name, res
 
 
@@ -443,7 +479,7 @@ def _(mo, repo_params, repo_url_input):
 def _(alt, pl, res):
     _version_data = [
         {"version": key, "datetime": value[0]["upload_time"]}
-        for key, value in res["releases"].items()
+        for key, value in res.get("releases", {}).items()
         if key.endswith(".0") and key != "0.0.0" and len(value) > 0
     ]
     df_versions = pl.DataFrame(
@@ -465,7 +501,16 @@ def _(alt, pl, res):
 
 @app.cell
 def _(alt, date_lines, date_text, df, granularity_select, show_versions):
-    color_title = "Year Added" if granularity_select.value == "Year" else "Quarter Added"
+    if granularity_select.value == "Year":
+        color_title = "Year Added"
+    elif granularity_select.value == "Quarter":
+        color_title = "Quarter Added"
+    elif granularity_select.value == "Month":
+        color_title = "Month Added"
+    elif granularity_select.value == "Day":
+        color_title = "Day Added"
+    else:  # "8h"
+        color_title = "8h Block Added"
 
     chart = (
         alt.Chart(df)
