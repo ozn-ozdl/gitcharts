@@ -117,9 +117,18 @@ def _(mo, repo_params):
 
 @app.cell
 def _(mo):
-    show_versions = mo.ui.checkbox(label="show versions")
+    show_versions = mo.ui.checkbox(label="show release markers")
     show_versions
     return (show_versions,)
+
+
+@app.cell
+def _(mo):
+    release_tags_only = mo.ui.checkbox(
+        label="only show release-like tags (semver)", value=True
+    )
+    release_tags_only
+    return (release_tags_only,)
 
 
 @app.cell
@@ -133,6 +142,10 @@ def _():
         granularity: str = Field(
             default="Quarter",
             description="Time granularity: Year, Quarter, Month, Day, 8h",
+        )
+        pypi: str = Field(
+            default="",
+            description="PyPI project name for release markers (defaults to repo name)",
         )
 
     return (RepoParams,)
@@ -453,39 +466,72 @@ def _(datetime, granularity_select, pl, raw_df):
 
 
 @app.cell
-def _(mo, repo_params, repo_url_input):
-    import httpx
+def _(mo, release_tags_only, repo_params, repo_path, repo_url_input, subprocess):
+    import re as _re
 
     _repo = repo_params.repo if mo.app_meta().mode == "script" else repo_url_input.value
     repo_name = _repo.rstrip("/").split("/")[-1].removesuffix(".git")
 
-    try:
-        _resp = httpx.get(
-            f"https://pypi.org/pypi/{repo_name}/json",
-            follow_redirects=True,
-            timeout=10,
-        )
-        _json = _resp.json() if _resp.status_code == 200 else {}
-    except (httpx.RequestError, ValueError):
-        _json = {}
+    semver_re = _re.compile(r"^v?\d+\.\d+\.\d+([\-+].+)?$")
 
-    # PyPI error payloads (e.g. 404) may not include "releases".
-    res = _json if isinstance(_json, dict) else {}
-    res.setdefault("releases", {})
-    return repo_name, res
+    def _run_git(args: list[str]) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    tags_error = ""
+    try:
+        # One tag name per line, sorted by tagger/creator date where available.
+        tag_lines = _run_git(["tag", "--sort=creatordate", "--list"]).splitlines()
+        tags = [t.strip() for t in tag_lines if t.strip()]
+    except Exception as e:
+        tags = []
+        tags_error = f"Failed to list git tags: {e}"
+
+    if release_tags_only.value:
+        tags = [t for t in tags if semver_re.match(t)]
+
+    release_markers: list[dict[str, str]] = []
+    if not tags_error:
+        for tag in tags:
+            try:
+                sha = _run_git(["rev-list", "-n", "1", tag]).strip()
+                if not sha:
+                    continue
+                # Use the commit timestamp for the tagged commit.
+                ts = _run_git(["show", "-s", "--format=%ct", sha]).strip()
+                release_markers.append({"tag": tag, "commit_ts": ts})
+            except Exception:
+                # Skip tags we can't resolve
+                continue
+
+    if tags_error and mo.app_meta().mode == "script":
+        print(f"[warn] {tags_error} Release markers will be omitted.")
+
+    return repo_name, release_markers, tags_error
 
 
 @app.cell
-def _(alt, pl, res):
+def _(alt, mo, pl, release_markers, tags_error):
+    if tags_error and mo.app_meta().mode != "script":
+        mo.callout(
+            f"{tags_error}\n\nRelease markers will be omitted.",
+            kind="warn",
+        )
+
     _version_data = [
-        {"version": key, "datetime": value[0]["upload_time"]}
-        for key, value in res.get("releases", {}).items()
-        if key.endswith(".0") and key != "0.0.0" and len(value) > 0
+        {"version": m["tag"], "datetime": int(m["commit_ts"])}
+        for m in release_markers
+        if m.get("commit_ts")
     ]
     df_versions = pl.DataFrame(
         _version_data,
-        schema={"version": pl.Utf8, "datetime": pl.Utf8},
-    ).with_columns(datetime=pl.col("datetime").str.to_datetime())
+        schema={"version": pl.Utf8, "datetime": pl.Int64},
+    ).with_columns(datetime=pl.from_epoch(pl.col("datetime"), time_unit="s"))
 
     base_chart = alt.Chart(df_versions)
 
