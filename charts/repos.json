@@ -6,5 +6,6 @@
   "narwhals",
   "scikit-lego",
   "sentence-transformers",
+  "t3code",
   "wandb"
 ]

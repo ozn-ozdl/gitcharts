@@ -43,6 +43,9 @@ def _():
     import altair as alt
     from diskcache import Cache
 
+    # Allow large datasets in Altair (needed for big repos)
+    alt.data_transformers.disable_max_rows()
+
     cache = Cache("git-research")
     return alt, cache, datetime, pl, subprocess
 
@@ -96,10 +99,16 @@ def _(mo):
 
 
 @app.cell
-def _(mo):
+def _(mo, repo_params):
+    # In script mode, honor the CLI flag; otherwise default to Quarter for the UI.
+    if mo.app_meta().mode == "script":
+        default_granularity = getattr(repo_params, "granularity", "Quarter")
+    else:
+        default_granularity = "Quarter"
+
     granularity_select = mo.ui.dropdown(
-        options=["Year", "Quarter"],
-        value="Quarter",
+        options=["Year", "Quarter", "Month", "Day", "8h"],
+        value=default_granularity,
         label="Time granularity",
     )
     granularity_select
@@ -108,9 +117,18 @@ def _(mo):
 
 @app.cell
 def _(mo):
-    show_versions = mo.ui.checkbox(label="show versions")
+    show_versions = mo.ui.checkbox(label="show release markers")
     show_versions
     return (show_versions,)
+
+
+@app.cell
+def _(mo):
+    release_tags_only = mo.ui.checkbox(
+        label="only show release-like tags (semver)", value=True
+    )
+    release_tags_only
+    return (release_tags_only,)
 
 
 @app.cell
@@ -121,6 +139,14 @@ def _():
     class RepoParams(BaseModel):
         repo: str = Field(description="Repository URL (HTTPS)")
         samples: int = Field(default=100, description="Number of commits to sample")
+        granularity: str = Field(
+            default="Quarter",
+            description="Time granularity: Year, Quarter, Month, Day, 8h",
+        )
+        pypi: str = Field(
+            default="",
+            description="PyPI project name for release markers (defaults to repo name)",
+        )
 
     return (RepoParams,)
 
@@ -407,9 +433,21 @@ def _(datetime, granularity_select, pl, raw_df):
         dt = datetime.fromtimestamp(ts)
         if granularity == "Year":
             return str(dt.year)
-        else:  # Quarter
+        elif granularity == "Quarter":
             q = (dt.month - 1) // 3 + 1
             return f"{dt.year}-Q{q}"
+        elif granularity == "Month":
+            return dt.strftime("%Y-%m")
+        elif granularity == "Day":
+            return dt.strftime("%Y-%m-%d")
+        elif granularity == "8h":
+            block = dt.hour // 8  # 0,1,2
+            start_hour = block * 8
+            end_hour = start_hour + 8
+            return f"{dt.strftime('%Y-%m-%d')} {start_hour:02d}:00-{end_hour:02d}:00"
+        else:
+            # Fallback to day-level if an unknown granularity sneaks in
+            return dt.strftime("%Y-%m-%d")
 
 
     # Apply granularity and aggregate
@@ -428,28 +466,72 @@ def _(datetime, granularity_select, pl, raw_df):
 
 
 @app.cell
-def _(mo, repo_params, repo_url_input):
-    import httpx
+def _(mo, release_tags_only, repo_params, repo_path, repo_url_input, subprocess):
+    import re as _re
 
     _repo = repo_params.repo if mo.app_meta().mode == "script" else repo_url_input.value
-    parts = _repo.split("/")
-    repo_name = parts[-2] if _repo.endswith("/") else parts[-1]
+    repo_name = _repo.rstrip("/").split("/")[-1].removesuffix(".git")
 
-    res = httpx.get(f"https://pypi.org/pypi/{repo_name}/json").json()
-    return repo_name, res
+    semver_re = _re.compile(r"^v?\d+\.\d+\.\d+([\-+].+)?$")
+
+    def _run_git(args: list[str]) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    tags_error = ""
+    try:
+        # One tag name per line, sorted by tagger/creator date where available.
+        tag_lines = _run_git(["tag", "--sort=creatordate", "--list"]).splitlines()
+        tags = [t.strip() for t in tag_lines if t.strip()]
+    except Exception as e:
+        tags = []
+        tags_error = f"Failed to list git tags: {e}"
+
+    if release_tags_only.value:
+        tags = [t for t in tags if semver_re.match(t)]
+
+    release_markers: list[dict[str, str]] = []
+    if not tags_error:
+        for tag in tags:
+            try:
+                sha = _run_git(["rev-list", "-n", "1", tag]).strip()
+                if not sha:
+                    continue
+                # Use the commit timestamp for the tagged commit.
+                ts = _run_git(["show", "-s", "--format=%ct", sha]).strip()
+                release_markers.append({"tag": tag, "commit_ts": ts})
+            except Exception:
+                # Skip tags we can't resolve
+                continue
+
+    if tags_error and mo.app_meta().mode == "script":
+        print(f"[warn] {tags_error} Release markers will be omitted.")
+
+    return repo_name, release_markers, tags_error
 
 
 @app.cell
-def _(alt, pl, res):
+def _(alt, mo, pl, release_markers, tags_error):
+    if tags_error and mo.app_meta().mode != "script":
+        mo.callout(
+            f"{tags_error}\n\nRelease markers will be omitted.",
+            kind="warn",
+        )
+
     _version_data = [
-        {"version": key, "datetime": value[0]["upload_time"]}
-        for key, value in res["releases"].items()
-        if key.endswith(".0") and key != "0.0.0" and len(value) > 0
+        {"version": m["tag"], "datetime": int(m["commit_ts"])}
+        for m in release_markers
+        if m.get("commit_ts")
     ]
     df_versions = pl.DataFrame(
         _version_data,
-        schema={"version": pl.Utf8, "datetime": pl.Utf8},
-    ).with_columns(datetime=pl.col("datetime").str.to_datetime())
+        schema={"version": pl.Utf8, "datetime": pl.Int64},
+    ).with_columns(datetime=pl.from_epoch(pl.col("datetime"), time_unit="s"))
 
     base_chart = alt.Chart(df_versions)
 
@@ -465,7 +547,16 @@ def _(alt, pl, res):
 
 @app.cell
 def _(alt, date_lines, date_text, df, granularity_select, show_versions):
-    color_title = "Year Added" if granularity_select.value == "Year" else "Quarter Added"
+    if granularity_select.value == "Year":
+        color_title = "Year Added"
+    elif granularity_select.value == "Quarter":
+        color_title = "Quarter Added"
+    elif granularity_select.value == "Month":
+        color_title = "Month Added"
+    elif granularity_select.value == "Day":
+        color_title = "Day Added"
+    else:  # "8h"
+        color_title = "8h Block Added"
 
     chart = (
         alt.Chart(df)
