@@ -7,5 +7,6 @@
   "scikit-lego",
   "sentence-transformers",
   "t3code",
+  "uploadthing",
   "wandb"
 ]
