@@ -107,7 +107,7 @@ def _(mo, repo_params):
         default_granularity = "Quarter"
 
     granularity_select = mo.ui.dropdown(
-        options=["Year", "Quarter", "Month", "Day", "8h"],
+        options=["Year", "Quarter", "Month", "Week", "Day", "8h"],
         value=default_granularity,
         label="Time granularity",
     )
@@ -438,6 +438,9 @@ def _(datetime, granularity_select, pl, raw_df):
             return f"{dt.year}-Q{q}"
         elif granularity == "Month":
             return dt.strftime("%Y-%m")
+        elif granularity == "Week":
+            iso = dt.isocalendar()
+            return f"{iso.year}-W{iso.week:02d}"
         elif granularity == "Day":
             return dt.strftime("%Y-%m-%d")
         elif granularity == "8h":
@@ -553,6 +556,8 @@ def _(alt, date_lines, date_text, df, granularity_select, show_versions):
         color_title = "Quarter Added"
     elif granularity_select.value == "Month":
         color_title = "Month Added"
+    elif granularity_select.value == "Week":
+        color_title = "Week Added"
     elif granularity_select.value == "Day":
         color_title = "Day Added"
     else:  # "8h"
@@ -590,6 +595,8 @@ def _(alt, date_lines, date_text, df, granularity_select, show_versions):
 
 @app.cell
 def _(Path, alt, chart, date_lines, date_text, out, repo_name):
+    import json
+
     Path("charts").mkdir(exist_ok=True)
 
     clean_path = Path("charts") / (repo_name + "-clean.json")
@@ -606,6 +613,23 @@ def _(Path, alt, chart, date_lines, date_text, out, repo_name):
         .to_dict()
     )
     versioned_path.write_text(alt.Chart.from_dict(versioned_chart).to_json())
+
+    # Ensure the repo appears in charts/repos.json for the HTML viewer.
+    repos_path = Path("charts") / "repos.json"
+    try:
+        if repos_path.exists():
+            existing = json.loads(repos_path.read_text())
+            repos = existing if isinstance(existing, list) else []
+        else:
+            repos = []
+    except Exception:
+        repos = []
+
+    if repo_name not in repos:
+        repos.append(repo_name)
+        repos.sort()
+        repos_path.write_text(json.dumps(repos, indent=2))
+
     return
 
 

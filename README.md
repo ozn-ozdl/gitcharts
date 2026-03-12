@@ -8,6 +8,17 @@
 
 With charts like this you get an idea of how quickly code is rewritten in a repo. You can explore the GitHub pages link or the marimo notebook to learn more.
 
+## Fork details
+
+This repository is a **fork of [`koaning/gitcharts`](https://github.com/koaning/gitcharts)**.
+
+In this fork:
+
+- **CLI/script mode**: `git_archaeology.py` can be run directly as a script (e.g. via `uv run`) with flags such as `--repo`, `--samples`, and `--granularity`.
+- **Cached cloning and parallel analysis**: repositories are cloned into a local cache and analyzed in parallel for faster runs on large histories.
+- **Chart artifact generation**: running the script writes Vega-Lite specs (`*-clean.json` and `*-versioned.json`) into `charts/` and keeps `charts/repos.json` in sync so new repos automatically appear in the viewer.
+- **Release markers from git tags**: versioned charts include release markers based on git tags, with an option to restrict to semver-like tags.
+
 ## CLI Usage
 
 You can also run `git_archaeology.py` as a command-line script:
@@ -20,7 +31,7 @@ uv run git_archaeology.py --repo https://github.com/marimo-team/marimo --samples
 
 - `--repo` (required) — Repository URL (HTTPS)
 - `--samples` (optional, default: 100) — Number of commits to sample
- - `--granularity` (optional, default: `Quarter`) — Time bucket for code age: one of `Year`, `Quarter`, `Month`, `Day`, `8h`
+- `--granularity` (optional, default: `Quarter`) — Time bucket for code age: one of `Year`, `Quarter`, `Month`, `Week`, `Day`, `8h`
 
 ## Viewing charts
 
